@@ -2,7 +2,7 @@
 // shader. The background is still Hyprland's own (cached) blur; we only change
 // how it is sampled, so the cost is a few ALU ops + 1-3 texture reads per pixel.
 //
-// Hook layout:
+// Hook layout (Hyprland 0.57):
 //   renderTextureWithBlurInternal  -> remember data.blurredBG, call original
 //   renderTextureInternal          -> if asked to draw that exact texture, draw
 //                                     it with the glass shader instead
@@ -42,8 +42,8 @@ using namespace Render::GL;
 
 using STexData = CHyprOpenGLImpl::STextureRenderData;
 
-using FnBlur = void (*)(CHyprOpenGLImpl*, SP<ITexture>, const CBox&, const STexData&);
-using FnTex  = void (*)(CHyprOpenGLImpl*, SP<ITexture>, const CBox&, const STexData&);
+using FnBlur = void (*)(CHyprOpenGLImpl*, CRenderContext&, SP<ITexture>, const CBox&, const STexData&);
+using FnTex  = void (*)(CHyprOpenGLImpl*, CRenderContext&, SP<ITexture>, const CBox&, const STexData&);
 
 static HANDLE         g_handle    = nullptr;
 static CFunctionHook* g_hookBlur  = nullptr;
@@ -62,8 +62,8 @@ static constexpr size_t                STATS_MAX      = 64;
 static constexpr size_t                STATS_NAME_MAX = 48;
 static std::map<std::string, uint64_t> g_stats;
 static uint64_t                        g_statsOther = 0, g_statsUnmatched = 0, g_statsDrawn = 0;
-static SP<SHyprCtlCommand>             g_ctlCmd;
-static SP<SHyprCtlCommand>             g_genieCmd;
+static SP<IPC::Socket1::SCommand>      g_ctlCmd;
+static SP<IPC::Socket1::SCommand>      g_genieCmd;
 
 static struct {
     GLint uvTL, uvBR, boxSize, radius, alpha, bezel, refraction, dispersion, specular, lightDir, brightness, saturation, shapeMode, surf, alphaCut;
@@ -176,21 +176,21 @@ static void restoreBlur() {
 }
 
 // Mirrors CHyprOpenGLImpl::renderTextureInternal, minus colour management, with our shader.
-static void drawGlass(CHyprOpenGLImpl* gl, SP<ITexture> tex, const CBox& box, const STexData& data, SP<ITexture> shapeTex, float cut) {
-    auto& rd = g_pHyprRenderer->m_renderData;
+static void drawGlass(CHyprOpenGLImpl* gl, CRenderContext& ctx, SP<ITexture> tex, const CBox& box, const STexData& data, SP<ITexture> shapeTex, float cut) {
+    auto& rd = ctx.m_data;
     if (!data.damage || data.damage->empty())
         return;
 
     CBox newBox = box;
     rd.renderModif.applyToBox(newBox);
 
-    const auto MONITOR_INVERTED = Math::wlTransformToHyprutils(Math::invertTransform(rd.pMonitor->m_transform));
-    auto       TRANSFORM        = tex->m_transform;
-    if (g_pHyprRenderer->monitorTransformEnabled())
-        TRANSFORM = Math::composeTransform(MONITOR_INVERTED, TRANSFORM);
-    const auto glMatrix = g_pHyprRenderer->projectBoxToTarget(newBox, TRANSFORM);
+    // the monitor's own transform is projectBoxToTarget's business since 0.57
+    const auto TRANSFORM = Math::invertTransform(tex->m_transform);
+    const auto glMatrix  = g_pHyprRenderer->projectBoxToTarget(ctx, newBox, TRANSFORM);
 
-    glActiveTexture(GL_TEXTURE0);
+    // Hyprland keeps a shadow of the active texture unit and the bound array
+    // buffer: both are set through it, or its next draw trusts a stale one.
+    gl->setActiveTexture(GL_TEXTURE0);
     tex->bind();
     tex->setTexParameter(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     tex->setTexParameter(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -222,28 +222,28 @@ static void drawGlass(CHyprOpenGLImpl* gl, SP<ITexture> tex, const CBox& box, co
     glUniform1i(g_loc.surf, 1);
     glUniform1f(g_loc.alphaCut, cut);
     if (shapeTex) {
-        glActiveTexture(GL_TEXTURE1);
+        gl->setActiveTexture(GL_TEXTURE1);
         shapeTex->bind();
         shapeTex->setTexParameter(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         shapeTex->setTexParameter(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glActiveTexture(GL_TEXTURE0);
+        gl->setActiveTexture(GL_TEXTURE0);
     }
 
-    glBindVertexArray(shader->getUniformLocation(SHADER_SHADER_VAO));
-
-    // custom UVs: the box maps onto its own region of the monitor-sized blur texture
-    glBindBuffer(GL_ARRAY_BUFFER, shader->getUniformLocation(SHADER_SHADER_VBO));
+    // custom UVs: the box maps onto its own region of the monitor-sized blur
+    // texture. A shader has a second, streamed vertex pair for that since 0.57.
+    glBindVertexArray(shader->getUniformLocation(SHADER_SHADER_UV_VAO));
+    gl->bindArrayBuffer(shader->getUniformLocation(SHADER_SHADER_UV_VBO));
+    glBufferData(GL_ARRAY_BUFFER, sizeof(fullVerts), nullptr, GL_DYNAMIC_DRAW);
     auto verts = fullVerts;
     verts[0].u = uv0.x, verts[0].v = uv0.y;
     verts[1].u = uv0.x, verts[1].v = uv1.y;
     verts[2].u = uv1.x, verts[2].v = uv0.y;
     verts[3].u = uv1.x, verts[3].v = uv1.y;
-    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts.data(), GL_DYNAMIC_DRAW);
-    shader->setUsesCustomUV(true);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts.data());
 
     auto drawRects = [&](const CRegion& region) {
         region.forEachRect([&](const auto& RECT) {
-            gl->scissor(&RECT, rd.transformDamage);
+            gl->scissor(ctx, &RECT, rd.transformDamage);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         });
     };
@@ -256,17 +256,18 @@ static void drawGlass(CHyprOpenGLImpl* gl, SP<ITexture> tex, const CBox& box, co
             else
                 damageClip.intersect(data.clipRegion);
         }
+        damageClip.intersect(*data.damage);  // as renderTextureInternal does since 0.57
         if (!damageClip.empty())
             drawRects(damageClip);
     } else
         drawRects(*data.damage);
 
     glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    gl->bindArrayBuffer(0);
     if (shapeTex) {
-        glActiveTexture(GL_TEXTURE1);
+        gl->setActiveTexture(GL_TEXTURE1);
         shapeTex->unbind();
-        glActiveTexture(GL_TEXTURE0);
+        gl->setActiveTexture(GL_TEXTURE0);
     }
     tex->unbind();
 }
@@ -292,19 +293,19 @@ static void countStat(std::string key) {
 // the screen edges or see-through margin, not the card's. Boxed as a window,
 // the lens lands on those edges, where it is offscreen or cut away by
 // ignore_alpha, and what is left is flat blur.
-static bool coversMonitor(const STexData& data, const CBox& box) {
+static bool coversMonitor(CRenderContext& ctx, const STexData& data, const CBox& box) {
     if (!data.currentLS.lock())
         return false;
-    const auto px = g_pHyprRenderer->m_renderData.pMonitor->m_pixelSize;
+    const auto px = ctx.m_data.pMonitor->m_pixelSize;
     return box.width >= px.x * 0.9 || box.height >= px.y * 0.9;
 }
 
-static void hkRenderTextureWithBlurInternal(CHyprOpenGLImpl* thisptr, SP<ITexture> tex, const CBox& box, const STexData& data) {
+static void hkRenderTextureWithBlurInternal(CHyprOpenGLImpl* thisptr, CRenderContext& ctx, SP<ITexture> tex, const CBox& box, const STexData& data) {
     // A window being bent (genie.inc) has a matte for where its blur goes, which
     // the lens knows nothing of: that one keeps Hyprland's own blur.
     bool glass = data.blurredBG && !data.blurAlphaMatte && wantsGlass(data) && ensureShader();
     g_pendingShape.reset();
-    if (glass && coversMonitor(data, box)) {
+    if (glass && coversMonitor(ctx, data, box)) {
         // shape from alpha needs a plain 2D RGBA texture; otherwise keep stock blur
         if (g_cfg.shapeLayers->value() && tex->m_type == TEXTURE_RGBA) {
             g_pendingShape = tex;
@@ -315,7 +316,7 @@ static void hkRenderTextureWithBlurInternal(CHyprOpenGLImpl* thisptr, SP<ITextur
     countStat((glass ? (g_pendingShape ? "shape " : "glass ") : (data.blurredBG ? "skip " : "nobg ")) + surfaceLabel(data));
     if (glass)
         g_pendingBG = data.blurredBG.get();
-    ((FnBlur)g_hookBlur->m_original)(thisptr, tex, box, data);
+    ((FnBlur)g_hookBlur->m_original)(thisptr, ctx, tex, box, data);
     // Hyprland cuts a blur to its surface's shape with the stencil and leaves
     // the stencil write-protected after. The titlebar hides the part of itself
     // that runs under a rounded window with the stencil too, and does not
@@ -328,29 +329,55 @@ static void hkRenderTextureWithBlurInternal(CHyprOpenGLImpl* thisptr, SP<ITextur
     g_pendingShape.reset();
 }
 
-static void hkRenderTextureInternal(CHyprOpenGLImpl* thisptr, SP<ITexture> tex, const CBox& box, const STexData& data) {
+static void hkRenderTextureInternal(CHyprOpenGLImpl* thisptr, CRenderContext& ctx, SP<ITexture> tex, const CBox& box, const STexData& data) {
     if (g_pendingBG && tex.get() == g_pendingBG) {
         g_pendingBG = nullptr;  // only the background pass, never the window itself
         g_statsDrawn++;
-        drawGlass(thisptr, tex, box, data, g_pendingShape, g_pendingCut);
+        drawGlass(thisptr, ctx, tex, box, data, g_pendingShape, g_pendingCut);
         return;
     }
-    ((FnTex)g_hookTex->m_original)(thisptr, tex, box, data);
+    // A window being poured (genie.inc) is drawn here directly, its blur mixed
+    // in by Hyprland's own shader through a matte. It gets the lens bent the way
+    // it is, drawn into a copy of the blurred background that then stands in
+    // for it (Genie::lens).
+    if (data.blur && data.forceBlurBlend && data.blurredBG && data.blurAlphaMatte && g_cfg.enabled->value() && g_cfg.windows->value() && !data.currentLS.lock()) {
+        if (const auto LENS = Genie::lens(ctx, data.blurredBG, g_cfg.bezel->value(), g_cfg.refraction->value(), g_cfg.dispersion->value(), g_cfg.specular->value(),
+                                          g_cfg.lightAngle->value(), g_cfg.brightness->value(), g_cfg.saturation->value())) {
+            STexData bent  = data;
+            bent.blurredBG = LENS->getTexture();
+            countStat("bent window");
+            ((FnTex)g_hookTex->m_original)(thisptr, ctx, tex, box, bent);
+            return;
+        }
+    }
+    ((FnTex)g_hookTex->m_original)(thisptr, ctx, tex, box, data);
 }
 
-// Hyprland re-blurs only a margin of oneBlurRadius() around what changed. The
-// lens reads up to refraction * (1 + dispersion) px away, which with a small
+// Hyprland re-blurs only a margin of the blur's own radius around what changed.
+// The lens reads up to refraction * (1 + dispersion) px away, which with a small
 // blur is far past that margin, so it would pick up stale pixels: widen it.
-using FnRadius = float (*)(Render::CRenderPass*);
-static float hkOneBlurRadius(Render::CRenderPass* thisptr) {
-    const float orig = ((FnRadius)g_hookRadius->m_original)(thisptr);
-    if (!g_cfg.enabled->value())
-        return orig;
+// 0.56 had the radius as CRenderPass::oneBlurRadius(); since 0.57 the pass asks
+// the renderer to grow a region by it (expandBlurDamage, radius * multiplier),
+// and the radius itself belongs to whichever blur is configured.
+using FnExpand = void (*)(void*, CRegion&, float);
+static void hkExpandBlurDamage(void* thisptr, CRegion& damage, float multiplier) {
+    if (!g_cfg.enabled->value()) {
+        ((FnExpand)g_hookRadius->m_original)(thisptr, damage, multiplier);
+        return;
+    }
     float scale = 1.F;
     for (const auto& m : State::monitorState()->monitors())
         scale = std::max(scale, m->m_scale);
     const float reach = std::abs(g_cfg.refraction->value()) * (1.F + std::max(0.F, g_cfg.dispersion->value())) * scale;
-    return std::max(orig, std::ceil(reach) + 2.F);
+    const float want  = (std::ceil(reach) + 2.F) * multiplier;
+    // What the blur's own radius comes to, measured on a single pixel.
+    CRegion probe{CBox{0, 0, 1, 1}};
+    ((FnExpand)g_hookRadius->m_original)(thisptr, probe, multiplier);
+    const float orig = (probe.getExtents().width - 1) / 2.F;
+    if (orig >= want)
+        ((FnExpand)g_hookRadius->m_original)(thisptr, damage, multiplier);
+    else
+        damage.expand(want);
 }
 
 static CFunctionHook* hookMember(const std::string& name, void* dest, const std::string& cls = "CHyprOpenGLImpl") {
@@ -409,7 +436,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     g_hookBlur = hookMember("renderTextureWithBlurInternal", (void*)&hkRenderTextureWithBlurInternal);
     g_hookTex  = hookMember("renderTextureInternal", (void*)&hkRenderTextureInternal);
-    g_hookRadius = hookMember("oneBlurRadius", (void*)&hkOneBlurRadius, "Render::CRenderPass");
+    g_hookRadius = hookMember("expandBlurDamage", (void*)&hkExpandBlurDamage, "Render::GL::CHyprGLRenderer");
 
     g_cfg.genie     = addB("plugin:liquidglass:genie", "pour windows into the dock (hyprctl genie)", true);
     g_cfg.genieFlip = addB("plugin:liquidglass:genie_flip", "the genie pours upward: flip it", false);
@@ -423,12 +450,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             g_hookFading->unhook();
         g_hookFading = g_hookOver = nullptr;
     }
+#if GLASS_CAPTURE_WITHOUT_NUDGE
     try {
         g_hookCapture = hookMember("renderWindow", (void*)&hkCaptureRenderWindow, "Screenshare::CScreenshareFrame");
     } catch (...) { g_hookCapture = nullptr; }
+#endif
     Buttons::init();
-    g_genieCmd = HyprlandAPI::registerHyprCtlCommand(handle, SHyprCtlCommand{.name = "genie", .exact = false, .fn = [](eHyprCtlOutputFormat, std::string request) {
-        return Genie::command(request);
+    g_genieCmd = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "genie", .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = [](const IPC::Socket1::SRequest& request) -> IPC::Socket1::SResponse {
+        return Genie::command(request.command);
     }});
 
     // A reload puts the file's blur back: that's the user's now, so save it and
@@ -441,7 +470,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     });
     g_applyLater = g_pEventLoopManager->doLaterLock(applyBlur);
 
-    g_ctlCmd = HyprlandAPI::registerHyprCtlCommand(handle, SHyprCtlCommand{.name = "liquidglass", .exact = true, .fn = [](eHyprCtlOutputFormat, std::string) {
+    g_ctlCmd = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "liquidglass", .match = IPC::Socket1::COMMAND_MATCH_EXACT, .handler = [](const IPC::Socket1::SRequest&) -> IPC::Socket1::SResponse {
         applyBlur();  // pick up blur_size / blur_passes / enabled changes
         for (const auto& m : State::monitorState()->monitors())
             g_pHyprRenderer->damageMonitor(m);  // config changes don't damage; repaint so tweaks show

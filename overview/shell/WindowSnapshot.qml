@@ -119,7 +119,10 @@ Scope {
       // the window's own rectangle. Not on a fullscreen window; a maximized one
       // keeps it.
       const deco = root.overlay.deco
+      // Only on a floating one: since Omarchy 4.6 every window carries the tag,
+      // and the bar is drawn on those that float.
       const barred = deco.bars === true && ((top.lastIpcObject || {}).fullscreen || 0) < 2
+                  && (top.lastIpcObject || {}).floating === true
                   && (deco.barTag === "" || tags.some(t => String(t).replace(/\*$/, "") === deco.barTag))
       const entry = root.kept(before[top.address], {
         x: rect.x - mon.x,

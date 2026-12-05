@@ -55,9 +55,11 @@ local note = runtime and (runtime .. "/omardeck-titlebar.json") or nil
 local buttons_note = runtime and (runtime .. "/omardeck-buttons.conf") or nil
 local bar = { buttons = {} }
 
-local ICONS = { ["×"] = "󰅖", ["□"] = "󰖯", ["−"] = "󰖰" }
+-- The tile button (Omarchy 4.6) keeps its own character.
+local ICONS = { ["×"] = "󰅖", ["□"] = "󰖯", ["−"] = "󰖰", ["◫"] = "◫" }
 -- The theme's colour for each, by name and then by its terminal colour.
-local ROLES = { ["×"] = { "red", "color1" }, ["□"] = { "green", "color2" }, ["−"] = { "yellow", "color3" } }
+local ROLES = { ["×"] = { "red", "color1" }, ["□"] = { "green", "color2" }, ["−"] = { "yellow", "color3" },
+                ["◫"] = { "blue", "color4" } }
 -- As wide as the button's own square, the size Omarchy gives it.
 local DOT = 20
 
@@ -88,6 +90,39 @@ local function mixed(a, b, share)
   if not ar or not br then return a end
   local function mix(x, y) return math.floor(tonumber(x, 16) * share + tonumber(y, 16) * (1 - share) + 0.5) end
   return string.format("rgb(%02X%02X%02X)", mix(ar, br), mix(ag, bg), mix(ab, bb))
+end
+
+-- The buttons as last recorded, kept between config loads. Omarchy 4.6's titlebar
+-- plugin has the config loaded a second time once it is in, and that pass sets
+-- the bar up again without adding the buttons again: the plugin still has them,
+-- and without this the notes below would say there are none.
+local kept_path = runtime and (runtime .. "/omardeck-buttons.lua") or nil
+local stale = false   -- bar.buttons came from the file, not from this load
+local function keep_buttons()
+  if not kept_path then return end
+  local file = io.open(kept_path, "w")
+  if not file then return end
+  file:write("return {\n")
+  for _, b in ipairs(bar.buttons) do
+    file:write(string.format("  { icon = %q, size = %d, fg = %q, color = %q },\n",
+      tostring(b.icon or ""), tonumber(b.size) or 20, tostring(b.fg or ""), tostring(b.color or "")))
+  end
+  file:write("}\n")
+  file:close()
+end
+local function kept_buttons()
+  if not kept_path then return {} end
+  local chunk = loadfile(kept_path, "t", {})
+  local ok, list = pcall(chunk or function() return {} end)
+  if not ok or type(list) ~= "table" then return {} end
+  local out = {}
+  for _, b in ipairs(list) do
+    if type(b) == "table" and type(b.icon) == "string" then
+      out[#out + 1] = { icon = b.icon, size = tonumber(b.size) or 20,
+                        fg = b.fg ~= "" and b.fg or nil, color = b.color ~= "" and b.color or nil }
+    end
+  end
+  return out
 end
 
 local function quoted(value)
@@ -150,7 +185,8 @@ local function style_bar(config)
     if round then bars.button_rounding = 10 end
   end
   local text = type(bars.col) == "table" and bars.col.text or nil
-  bar = { buttons = {}, align = bars.bar_text_align, weight = bars.bar_text_weight,
+  stale = true
+  bar = { buttons = kept_buttons(), align = bars.bar_text_align, weight = bars.bar_text_weight,
           size = bars.bar_text_size, inactive = bars.bar_color_inactive,
           color = bars.bar_color, text = text,
           tag = bars.workspace_tag, height = bars.bar_height, padding = bars.bar_padding,
@@ -167,14 +203,17 @@ local function style_bar(config)
   write_note()
 end
 
-local wrapped = false
+-- Omarchy 4.6 loads the titlebar plugin again on every config load, which can put
+-- a fresh add_button in its table after ours went in: so what is remembered is
+-- our function, and it is put back whenever the one there is not it.
+local wrapper = nil
 local function wrap_buttons()
   local bars = hl.plugin and hl.plugin.hyprbars
-  if wrapped or type(bars) ~= "table" or type(bars.add_button) ~= "function" then
+  if type(bars) ~= "table" or type(bars.add_button) ~= "function" or bars.add_button == wrapper then
     return
   end
   local add_button = bars.add_button
-  bars.add_button = function(button)
+  wrapper = function(button)
     if type(button) == "table" and type(button.action) == "string" then
       local from, to = button.action:find(stock, 1, true)
       if from == 1 then
@@ -198,12 +237,17 @@ local function wrap_buttons()
           mine.fg = button.fg_color
         end
       end
+      if stale then
+        bar.buttons = {}
+        stale = false
+      end
       bar.buttons[#bar.buttons + 1] = mine
+      keep_buttons()
       write_note()
     end
     return add_button(button)
   end
-  wrapped = true
+  bars.add_button = wrapper
 end
 
 wrap_buttons()

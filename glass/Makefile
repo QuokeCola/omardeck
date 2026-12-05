@@ -6,7 +6,7 @@ CXXFLAGS += $(shell pkg-config --cflags $(PKGS))
 
 all: liquidglass.so
 
-liquidglass.so: src/main.cpp src/genie.inc src/buttons.inc src/glass.frag.inc src/genie.frag.inc
+liquidglass.so: src/main.cpp src/genie.inc src/buttons.inc src/glass.frag.inc src/genie.frag.inc src/lens.frag.inc
 	$(CXX) $(CXXFLAGS) src/main.cpp -o $@ $(shell pkg-config --libs $(PKGS)) -lGLESv2
 
 src/%.frag.inc: src/%.frag

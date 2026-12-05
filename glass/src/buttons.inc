@@ -11,6 +11,11 @@
 // start and after every reload of Hyprland's config.
 
 #include <hyprland/src/render/decorations/IHyprWindowDecoration.hpp>
+// A window's list of decorations is its presentation's own since 0.57, handed
+// out read-only; draw() below puts these last in it ("kept last").
+#define private public
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#undef private
 #include <hyprland/src/render/pass/RectPassElement.hpp>
 #include <hyprland/src/render/pass/TexPassElement.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
@@ -100,21 +105,43 @@ namespace Buttons {
 
         bool on() const {
             const auto W = window.lock();
-            if (!g_cfg.enabled || g_cfg.count <= 0 || !W || !W->m_isMapped || !W->m_workspace)
+            if (!g_cfg.enabled || g_cfg.count <= 0 || !W || !W->mapped() || !W->m_workspace)
                 return false;
             if (Fullscreen::controller()->getFullscreenModes(W).internal == Fullscreen::FSMODE_FULLSCREEN)
                 return false;
-            return g_cfg.tag.empty() || W->m_ruleApplicator->m_tagKeeper.isTagged(g_cfg.tag);
+            if (!g_cfg.tag.empty() && !W->m_ruleApplicator->m_tagKeeper.isTagged(g_cfg.tag))
+                return false;
+            // Since Omarchy 4.6 every window carries the tag and the bar is drawn
+            // on the floating ones only; and a rule (hyprbars:no_bar) takes it off
+            // an app with a header of its own. The bar says which: one that is
+            // drawn asks for room above the window, one that is not asks for none.
+            if (!W->isFloating())
+                return false;
+            for (auto const& d : W->presentation().m_windowDecorations) {
+                if (d.get() == this || d->getDisplayName() != "Hyprbar")
+                    continue;
+                const auto E = d->getPositioningInfo().desiredExtents;
+                return E.topLeft.y > 0 || E.bottomRight.y > 0;
+            }
+            return false;
+        }
+
+        // How far the window is drawn from where it is: its desktop's slide (none
+        // for a pinned window) and its own nudge, as Hyprland works them out.
+        Vector2D shift() const {
+            const auto P = window.lock()->presentation().renderPresentation();
+            return P.workspaceOffset + P.floatingOffset;
         }
 
         // Button `i`, counted from the right as the bar has them: where a click on
         // it lands, in the layout's logical pixels.
         CBox hitBox(int i) const {
+            return hitBox(i, shift());
+        }
+        CBox hitBox(int i, const Vector2D& shift) const {
             const auto W   = window.lock();
             CBox       box = W->getWindowMainSurfaceBox();
-            if (!W->m_pinned)
-                box.translate(W->m_workspace->m_renderOffset->value());
-            box.translate(W->m_floatingOffset);
+            box.translate(shift);
             const float right = box.x + box.width - g_cfg.padding - i * (g_cfg.hit + g_cfg.gap);
             return {right - g_cfg.hit, box.y - g_cfg.barHeight / 2.F - g_cfg.hit / 2.F, g_cfg.hit, g_cfg.hit};
         }
@@ -162,21 +189,21 @@ namespace Buttons {
             return "omardeck-buttons";
         }
 
-        virtual void draw(PHLMONITOR monitor, float const& a) {
+        virtual void draw(Render::CRenderContext& ctx, PHLMONITOR monitor, float const& a, const Render::SWindowRenderPresentation& presentation) {
             if (!on() || !monitor)
                 return;
             const auto W = window.lock();
 
             // The bar is a decoration too, and whichever was added last is drawn
             // over the other: these are kept last. Not from inside the drawing.
-            if (!W->m_windowDecorations.empty() && W->m_windowDecorations.back().get() != this) {
+            if (!W->presentation().m_windowDecorations.empty() && W->presentation().m_windowDecorations.back().get() != this) {
                 g_pEventLoopManager->doLater([self = this] {
                     if (std::ranges::find(g_decos, self) == g_decos.end())
                         return;
                     const auto W = self->window.lock();
                     if (!W)
                         return;
-                    auto& all = W->m_windowDecorations;
+                    auto& all = W->presentation().m_windowDecorations;
                     auto  it  = std::ranges::find_if(all, [self](auto const& d) { return d.get() == self; });
                     if (it != all.end() && it + 1 != all.end()) {
                         std::rotate(it, it + 1, all.end());
@@ -202,7 +229,7 @@ namespace Buttons {
                 // Eased, so it leaves and arrives gently.
                 const float t = shown[i] * shown[i] * (3.F - 2.F * shown[i]);
 
-                const CBox  hit = hitBox(i);
+                const CBox  hit = hitBox(i, presentation.workspaceOffset + presentation.floatingOffset);
                 const float d   = g_cfg.dot;
                 CBox        dot = {hit.x + (hit.width - d) / 2.F, hit.y + (hit.height - d) / 2.F, d, d};
                 dot.translate(-monitor->m_position).scale(monitor->m_scale).round();
@@ -214,10 +241,11 @@ namespace Buttons {
                 rect.box   = dot;
                 rect.color = CHyprColor(from.r + (into.r - from.r) * t, from.g + (into.g - from.g) * t, from.b + (into.b - from.b) * t, (from.a + (into.a - from.a) * t) * a);
                 rect.round = sc<int>(std::ceil(dot.width / 2.0));
-                // On the main pass by name, as the bar under them is: while the window
-                // is bent the genie brings both over to its buffer, in this order.
-                // Sent the usual way they would land there first, under the bar.
-                g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(rect));
+                // To the pass being drawn, as the bar under them goes since its 0.57
+                // build: the window's own buffer while it is bent, in this order.
+                // (On 0.56 both went on the main pass by name, and the genie brought
+                // them over; it still does that for anything that lands there.)
+                g_pHyprRenderer->addPassElement(ctx, makeUnique<CRectPassElement>(rect));
 
                 // The icon: its quiet colour at rest, crossed over to the one that
                 // reads on the button's colour. A texture has one colour, so two.
@@ -237,7 +265,7 @@ namespace Buttons {
                         data.tex = tex;
                         data.box = CBox{dot.x + (dot.width - tex->m_size.x) / 2.0, dot.y + (dot.height - tex->m_size.y) / 2.0, tex->m_size.x, tex->m_size.y}.round();
                         data.a   = alpha;
-                        g_pHyprRenderer->m_renderPass.add(makeUnique<CTexPassElement>(std::move(data)));
+                        g_pHyprRenderer->addPassElement(ctx, makeUnique<CTexPassElement>(std::move(data)));
                     }
                 }
             }
@@ -259,7 +287,7 @@ namespace Buttons {
         for (auto* d : g_decos)
             if (d->window.lock() == w)
                 return;
-        HyprlandAPI::addWindowDecoration(g_handle, w, makeUnique<CDeco>(w));
+        HyprlandAPI::addWindowDecoration(g_handle, w, makeShared<CDeco>(w));
     }
 
     static void init() {

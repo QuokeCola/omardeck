@@ -83,6 +83,73 @@ Scope {
     return typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(name) ? name : ""
   }
 
+  /** Where Omarchy's titlebar looks for an app's icon, in its order (appName.cpp,
+      iconFile): not the icon theme's drawing of it but the app's own, from
+      hicolor under each data folder -- the scalable one, then the largest
+      bitmap -- then /usr/share/pixmaps. The icon theme's comes last here, where
+      the bar has none. A desktop entry's X-Omarchy-Titlebar-Icon comes before its
+      Icon, as it does for the bar (`titlebarIconNames`). */
+  function titlebarIconsFor(appId) {
+    if (!appId) return []
+    const entry = DesktopEntries.heuristicLookup(appId)
+    const named = entry && entry.id ? root.titlebarIconNames[String(entry.id).toLowerCase()] : ""
+    const own = entry && entry.icon ? String(entry.icon) : String(appId)
+    return (named ? root.titlebarIconFiles(named) : []).concat(root.titlebarIconFiles(own))
+  }
+  function titlebarIconFiles(raw) {
+    if (raw.charAt(0) === "/") return ["file://" + raw]
+    const name = root.iconName(raw.replace(/\.(svg|png)$/, ""))
+    if (!name) return []
+    const home = Quickshell.env("XDG_DATA_HOME") || ((Quickshell.env("HOME") || "") + "/.local/share")
+    const bases = [home].concat((Quickshell.env("XDG_DATA_DIRS") || "/usr/local/share:/usr/share").split(":"))
+      .filter((b, i, all) => b && b.charAt(0) === "/" && all.indexOf(b) === i)
+    const out = []
+    for (const b of bases) out.push("file://" + b + "/icons/hicolor/scalable/apps/" + name + ".svg")
+    for (const b of bases)
+      for (const size of ["512x512", "256x256", "128x128", "96x96", "64x64", "48x48", "32x32"])
+        out.push("file://" + b + "/icons/hicolor/" + size + "/apps/" + name + ".png")
+    out.push("file:///usr/share/pixmaps/" + name + ".svg", "file:///usr/share/pixmaps/" + name + ".png")
+    const themed = Quickshell.iconPath(name, true) || ""
+    if (themed) out.push(themed)
+    return out
+  }
+  // The icon each desktop entry names for titlebars, by the entry's id in lower
+  // case. Quickshell does not hand out a key of Omarchy's own, so the entries are
+  // read for it: once, and again when the apps change. The user's folder is read
+  // last and so wins, as it does for the entries themselves.
+  property var titlebarIconNames: ({})
+  Process {
+    id: titlebarIconReader
+    command: ["/bin/sh", "-c",
+      'IFS=:; for d in ${XDG_DATA_DIRS:-/usr/local/share:/usr/share} "${XDG_DATA_HOME:-$HOME/.local/share}"; do '
+      + 'grep -H -m1 "^X-Omarchy-Titlebar-Icon=" "$d"/applications/*.desktop 2>/dev/null; done; true']
+    stdout: StdioCollector {
+      onStreamFinished: {
+        const names = {}
+        for (const line of String(text).split("\n")) {
+          const m = line.match(/([^\/]+)\.desktop:X-Omarchy-Titlebar-Icon=(.+)$/)
+          if (m) names[m[1].toLowerCase()] = m[2].trim()
+        }
+        root.titlebarIconNames = names
+        root.titlebarIconFound = ({})
+      }
+    }
+  }
+  Timer {
+    id: titlebarIconRead
+    interval: 1500
+    running: true
+    onTriggered: titlebarIconReader.running = true
+  }
+  Connections {
+    target: DesktopEntries.applications
+    function onValuesChanged() { titlebarIconRead.restart() }
+  }
+
+  // Which of those turned out to be there, by app: found once, by the first card
+  // that tries them (CardTitlebar.qml), and not looked for again.
+  property var titlebarIconFound: ({})
+
   function iconFor(appId) {
     if (!appId) return ""
     const entry = DesktopEntries.heuristicLookup(appId)

@@ -227,6 +227,9 @@ Scope {
   function hoverWorkspace(id, entered) { interaction.hoverWorkspace(id, entered) }
   function matches(win) { return interaction.matches(win) }
   function iconFor(appId) { return interaction.iconFor(appId) }
+  function titlebarIconsFor(appId) { return interaction.titlebarIconsFor(appId) }
+  function titlebarIconFound(appId) { return interaction.titlebarIconFound[appId] }
+  function setTitlebarIconFound(appId, url) { interaction.titlebarIconFound[appId] = url }
   function appNameFor(appId) { return interaction.appNameFor(appId) }
   function focusWindow(address) { interaction.focusWindow(address) }
   function goToWorkspace(id, monitorName) { interaction.goToWorkspace(id, monitorName) }

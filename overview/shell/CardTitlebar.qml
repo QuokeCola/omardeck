@@ -21,6 +21,20 @@ Item {
   readonly property var buttons: bar.deco.barButtons || []
   readonly property bool centred: bar.deco.barAlign === "center"
   readonly property string appName: bar.overlay.appNameFor(bar.card.modelData.appId)
+  // The app's icon, as the plugin sizes and spaces it (barDeco.cpp, iconSize and
+  // iconSpace): a little taller than the title's letters, a short way before
+  // them, the two placed as one; on its own when the title is off.
+  // Which file is not known until one loads: the places the plugin looks are
+  // tried in its order (`titlebarIconsFor`), and the one that loads is remembered
+  // for the app.
+  readonly property string appId: bar.card.modelData.appId || ""
+  readonly property var iconTries: bar.deco.barIcon === true && bar.visible ? bar.overlay.titlebarIconsFor(bar.appId) : []
+  property int iconTry: 0
+  onIconTriesChanged: bar.iconTry = 0
+  readonly property string iconSource: bar.deco.barIcon !== true ? ""
+    : (bar.overlay.titlebarIconFound(bar.appId) || bar.iconTries[bar.iconTry] || "")
+  readonly property real iconSize: bar.iconSource !== "" ? Math.max(12, Math.min(20, (bar.card.real.bar || 0) - 12)) : 0
+  readonly property real iconSpace: bar.iconSize > 0 ? bar.iconSize + Math.round(bar.deco.barPadding * 0.6) : 0
 
   visible: bar.card.barH > 0.5
   x: 0
@@ -44,13 +58,35 @@ Item {
     topLeftRadius: face.corner
     topRightRadius: face.corner
 
+    Image {
+      visible: bar.iconSize > 0 && status === Image.Ready
+      source: bar.iconSource
+      onStatusChanged: {
+        if (status === Image.Error && bar.iconTry < bar.iconTries.length - 1) bar.iconTry++
+        else if (status === Image.Ready && bar.appId !== "") bar.overlay.setTitlebarIconFound(bar.appId, String(source))
+      }
+      width: bar.iconSize
+      height: bar.iconSize
+      sourceSize: Qt.size(64, 64)
+      smooth: true
+      mipmap: true
+      asynchronous: true
+      anchors.verticalCenter: parent.verticalCenter
+      // With the title: just before its first letter. Without: where the title
+      // would be, in the middle of the bar or at its left.
+      x: Math.round(title.visible
+          ? title.x + (bar.centred ? Math.max(0, (title.width - title.contentWidth) / 2) : 0) - bar.iconSpace
+          : (bar.centred ? (face.width - bar.iconSize) / 2 : bar.deco.barPadding))
+    }
+
     Text {
+      id: title
       textFormat: Text.PlainText
       visible: bar.deco.barTitle
       // In the middle of the bar, as the plugin has it, and so kept clear of the
       // buttons on both sides; or from the left edge up to them.
       anchors.left: parent.left
-      anchors.leftMargin: bar.centred ? glyphs.width + 2 * bar.deco.barPadding : bar.deco.barPadding
+      anchors.leftMargin: (bar.centred ? glyphs.width + 2 * bar.deco.barPadding : bar.deco.barPadding) + bar.iconSpace
       anchors.right: glyphs.left
       anchors.rightMargin: bar.deco.barPadding
       anchors.verticalCenter: parent.verticalCenter

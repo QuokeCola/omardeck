@@ -46,6 +46,7 @@ const DEFAULTS = {
   barPadding: 10,
   barButtonPadding: 8,
   barTitle: true,
+  barIcon: false,
   barTag: "",
   // The bar of a window that is not in use; the same as `barColor` when the
   // plugin has none of its own.
@@ -92,7 +93,7 @@ const OPTIONS = [
   "plugin:hyprbars:bar_color", "plugin:hyprbars:col.text",
   "plugin:hyprbars:bar_text_size", "plugin:hyprbars:bar_text_font",
   "plugin:hyprbars:bar_padding", "plugin:hyprbars:bar_button_padding",
-  "plugin:hyprbars:bar_title_enabled", "plugin:hyprbars:workspace_tag",
+  "plugin:hyprbars:bar_title_enabled", "plugin:hyprbars:workspace_tag", "plugin:hyprbars:bar_app_icon",
   "plugin:liquidglass:genie", "plugin:hyprbars:bar_color_inactive",
 ];
 
@@ -184,6 +185,9 @@ function parse(text) {
     // Hyprland's default is on; unset, it reads as that.
     barTitle: !byName["plugin:hyprbars:bar_title_enabled"] || on("plugin:hyprbars:bar_title_enabled"),
     barTag: (byName["plugin:hyprbars:workspace_tag"] || {}).str || "",
+    // The app's icon before the title, or in its place (Omarchy 4.6); a plugin
+    // from before it has no such option, and none.
+    barIcon: on("plugin:hyprbars:bar_app_icon"),
     genie: on("plugin:liquidglass:genie"),
     // 0 is the plugin's "none of its own".
     barColorInactive: num("plugin:hyprbars:bar_color_inactive") !== 0
