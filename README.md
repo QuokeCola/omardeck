@@ -161,6 +161,13 @@ dragging it, writes it for you. See
 | `hoverWindows` | `true` | resting the pointer on an app with windows open lists them above its icon, to pick one |
 | `windowPicker` | `"aerial"` | an app with several windows opens the overview on them; `"cycle"` focuses them in turn |
 | `classAliases` | `{}` | `{"<regex on window class>": "<desktop id>"}` for apps whose window class matches no desktop file |
+| `uniformIcons` | `true` | draws every icon at the same apparent size, whatever share of its canvas the artwork fills |
+| `iconFill` | `0.8` | that size: the side of the square with the area of the artwork's outline (its convex hull), as a share of `iconSize` |
+| `iconScale` | `{}` | `{"<desktop id>": <scale>}` sets one app's scale by hand |
+
+The dock measures each icon it shows and keeps the result in `~/.config/omarchy/dock-icons.json`.
+It measures again when the shell starts and when the installed apps change, and rewrites the
+file if an icon came out different. Deleting the file only makes it measure everything afresh.
 
 ## Layout
 

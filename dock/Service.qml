@@ -33,6 +33,11 @@ import qs.Ui
 //             them in turn
 //   classAliases  {"<regex on window class>": "<desktop id>"} for apps whose
 //             class matches no desktop entry (e.g. MATLAB's versioned class)
+//   uniformIcons  draw every icon at the same apparent size, whatever share of
+//             its canvas the artwork fills (default true)
+//   iconFill      that size: the side of the square with the area of the artwork's outline,
+//             as a share of iconSize (default 0.8)
+//   iconScale     {"<desktop id>": <scale>} to set one app's scale by hand
 Item {
   id: root
   width: 0
@@ -124,6 +129,106 @@ Item {
     else list.push(key)
     root.setPinned(list)
   }
+
+  // ------------------------------------------------------------ icon sizes
+  // Icons fill their canvas very differently: a full-bleed square beside a small
+  // glyph on a transparent ground. Each icon's artwork is measured once (see the
+  // Canvas in the panel) and drawn scaled so its outline's area matches the others.
+  // What was measured is kept in dock-icons.json, so a known icon is the right
+  // size from the first frame; it is measured again each time the shell starts
+  // and whenever the installed apps change, and the file follows if it differs.
+  readonly property bool uniformIcons: config.uniformIcons !== false
+  readonly property real iconFill: Math.max(0.5, Math.min(1, Number(config.iconFill) || 0.8))
+  readonly property var iconScale: config.iconScale && typeof config.iconScale === "object" ? config.iconScale : ({})
+  // How far scaled-up artwork may reach, as a share of its cell: not past it.
+  readonly property real iconOvershoot: 1
+  readonly property string iconSizesPath: Quickshell.env("HOME") + "/.config/omarchy/dock-icons.json"
+  property var iconSizes: ({})    // icon source -> { fill, extent }, shares of the canvas
+  property var iconChecked: ({})  // sources measured since the shell started
+  property var iconQueue: []
+  property string iconBusy: ""
+  property var iconMeters: []
+  property var iconTries: ({})
+  property var iconLater: []     // unreadable just now, to try again shortly
+
+  FileView {
+    id: iconSizesFile
+    path: root.iconSizesPath
+    printErrors: false
+    onLoaded: {
+      var saved = {}
+      try { saved = JSON.parse(text()) || {} } catch (e) { console.warn("dock: bad dock-icons.json:", e) }
+      var next = {}
+      for (var k in saved) if (saved[k] && saved[k].fill > 0 && saved[k].extent > 0) next[k] = saved[k]
+      // Anything measured before the file arrived is newer than the file.
+      for (var m in root.iconSizes) if (root.iconChecked[m]) next[m] = root.iconSizes[m]
+      root.iconSizes = next
+    }
+  }
+  Timer { id: iconSave; interval: 800; onTriggered: iconSizesFile.setText(JSON.stringify(root.iconSizes, null, 2) + "\n") }
+
+  function iconScaleFor(key, src) {
+    var own = Number(root.iconScale[key])
+    if (own > 0) return Math.max(0.5, Math.min(1.5, own))
+    var m = root.uniformIcons ? root.iconSizes[src] : null
+    if (!m) return 1
+    var s = Math.min(root.iconFill / m.fill, root.iconOvershoot / m.extent)
+    return Math.round(Math.max(0.6, Math.min(1.4, s)) * 100) / 100
+  }
+
+  function iconWant(src) {
+    if (!src || root.iconChecked[src] || root.iconBusy === src || root.iconQueue.indexOf(src) >= 0) return
+    root.iconQueue.push(src)
+    root.iconPump()
+  }
+  function iconWantAll() {
+    for (var i = 0; i < root.items.length; i++) if (!root.items[i].separator) root.iconWant(root.iconFor(root.items[i].key))
+  }
+  function iconPump() {
+    if (root.iconBusy || !root.iconQueue.length) return
+    var meter = root.iconMeters.find(function(m) { return m.available })
+    if (!meter) return
+    root.iconBusy = root.iconQueue.shift()
+    iconOverdue.restart()
+    meter.measure(root.iconBusy)
+  }
+  // fill 0: the icon could not be read, and whatever is on file for it stays.
+  // That happens to the first ones asked for while the shell is still starting,
+  // so it is tried a few more times before being left alone.
+  function iconMeasured(src, fill, extent) {
+    if (!src || src !== root.iconBusy) return
+    iconOverdue.stop()
+    root.iconBusy = ""
+    if (!(fill > 0) && (root.iconTries[src] = (root.iconTries[src] || 0) + 1) < 4) {
+      root.iconLater.push(src)
+      iconRetry.restart()
+      Qt.callLater(root.iconPump)
+      return
+    }
+    root.iconChecked[src] = true
+    var old = root.iconSizes[src]
+    if (fill > 0 && extent > 0 && (!old || Math.abs(old.fill - fill) > 0.005 || Math.abs(old.extent - extent) > 0.005)) {
+      var next = {}
+      for (var k in root.iconSizes) next[k] = root.iconSizes[k]
+      next[src] = { fill: Math.round(fill * 1000) / 1000, extent: Math.round(extent * 1000) / 1000 }
+      root.iconSizes = next
+      iconSave.restart()
+    }
+    Qt.callLater(root.iconPump)
+  }
+  Timer { id: iconOverdue; interval: 3000; onTriggered: root.iconMeasured(root.iconBusy, 0, 0) }
+  Timer {
+    id: iconRetry
+    interval: 1500
+    onTriggered: {
+      var again = root.iconLater
+      root.iconLater = []
+      for (var i = 0; i < again.length; i++) root.iconWant(again[i])
+    }
+  }
+  // Installed apps changed: an icon may have been replaced. A scan reports each
+  // entry on its own, so wait for it to settle, then measure the dock's again.
+  Timer { id: iconRecheck; interval: 3000; onTriggered: { root.iconChecked = ({}); root.iconTries = ({}); root.iconWantAll() } }
 
   // ----------------------------------------------------------- window state
   // Read from Quickshell's own Hyprland connection: requests go over the
@@ -220,7 +325,7 @@ Item {
   // coalesce into one rebuild.
   Connections {
     target: DesktopEntries.applications
-    function onValuesChanged() { root.idCache = ({}); root.scheduleRebuild() }
+    function onValuesChanged() { root.idCache = ({}); root.scheduleRebuild(); iconRecheck.restart() }
   }
 
   function keyForClass(cls) {
@@ -410,6 +515,7 @@ Item {
       root.items = next
       root.syncCells(next)
     }
+    root.iconWantAll()
   }
 
   // ------------------------------------------------------------------ drag
@@ -950,6 +1056,100 @@ Item {
           acceptedButtons: Qt.NoButton
           onContainsMouseChanged: panel.hovered = containsMouse
 
+          // Reads an icon's pixels for root's icon sizes. Nothing is drawn: a
+          // Canvas is only the way to an image's pixels from QML, and it can
+          // give them only while it sits in a mapped window. It loads off the
+          // GUI thread, like the dock's own Images have to.
+          Canvas {
+            id: meter
+            width: 8
+            height: 8
+            opacity: 0
+            property string url: ""
+            Component.onCompleted: { root.iconMeters = root.iconMeters.concat([meter]); if (available) root.iconPump() }
+            Component.onDestruction: {
+              root.iconMeters = root.iconMeters.filter(function(m) { return m !== meter })
+              if (url) root.iconMeasured(url, 0, 0)
+            }
+            onAvailableChanged: if (available) root.iconPump()
+            onImageLoaded: {
+              if (!url) return
+              if (isImageLoaded(url)) read()
+              else if (isImageError(url)) done(0, 0)
+            }
+            function measure(u) {
+              url = u
+              if (isImageLoaded(u)) read()
+              else if (isImageError(u)) done(0, 0)
+              else loadImage(u)
+            }
+            function done(fill, extent) {
+              var u = url
+              url = ""
+              unloadImage(u)
+              root.iconMeasured(u, fill, extent)
+            }
+            // The artwork is where the icon's alpha, blurred a little so soft
+            // shadows and hairlines drop out, is over half. What reads as its
+            // size is its outline, not its ink: a glyph with gaps or notches
+            // looks as large as the shape a band stretched round it would make.
+            // So `fill` is the side of the square with the area of the artwork's
+            // convex hull, and `extent` the square about the centre that holds
+            // it all, both as shares of the canvas.
+            function read() {
+              var img = null
+              try { img = getContext("2d").createImageData(url) } catch (e) {}
+              if (!img || !(img.width > 0) || !(img.height > 0)) { done(0, 0); return }
+              var W = img.width, H = img.height, d = img.data
+              // Sampled down to about 64 px a side.
+              var st = Math.max(1, Math.round(Math.max(W, H) / 64)), w = Math.floor(W / st), h = Math.floor(H / st)
+              var a = new Float32Array(w * h), b = new Float32Array(w * h), x, y
+              for (y = 0; y < h; y++) for (x = 0; x < w; x++) a[y * w + x] = d[(y * st * W + x * st) * 4 + 3] / 255
+              for (var pass = 0; pass < 2; pass++) {
+                for (y = 0; y < h; y++) for (x = 0; x < w; x++)
+                  b[y * w + x] = ((x > 0 ? a[y * w + x - 1] : 0) + a[y * w + x] + (x < w - 1 ? a[y * w + x + 1] : 0)) / 3
+                for (y = 0; y < h; y++) for (x = 0; x < w; x++)
+                  a[y * w + x] = ((y > 0 ? b[(y - 1) * w + x] : 0) + b[y * w + x] + (y < h - 1 ? b[(y + 1) * w + x] : 0)) / 3
+              }
+              var x0 = w, x1 = -1, y0 = h, y1 = -1, side = Math.max(w, h), pts = []
+              for (y = 0; y < h; y++) {
+                var l = -1, r = -1
+                for (x = 0; x < w; x++) if (a[y * w + x] > 0.5) { if (l < 0) l = x; r = x }
+                if (l < 0) continue
+                // Each row's two ends are all the hull can touch; sorted by x for it below.
+                pts.push([l, y])
+                if (r > l) pts.push([r, y])
+                if (l < x0) x0 = l
+                if (r > x1) x1 = r
+                if (y < y0) y0 = y
+                y1 = y
+              }
+              if (!pts.length) { done(0, 0); return }
+              pts.sort(function(p, q) { return p[0] - q[0] || p[1] - q[1] })
+              function turn(o, p, q) { return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]) }
+              var lo = [], up = [], i
+              for (i = 0; i < pts.length; i++) {
+                while (lo.length > 1 && turn(lo[lo.length - 2], lo[lo.length - 1], pts[i]) <= 0) lo.pop()
+                lo.push(pts[i])
+              }
+              for (i = pts.length - 1; i >= 0; i--) {
+                while (up.length > 1 && turn(up[up.length - 2], up[up.length - 1], pts[i]) <= 0) up.pop()
+                up.push(pts[i])
+              }
+              var hull = lo.slice(0, -1).concat(up.slice(0, -1)), area = 0, rim = 0
+              for (i = 0; i < hull.length; i++) {
+                var p = hull[i], q = hull[(i + 1) % hull.length]
+                area += p[0] * q[1] - q[0] * p[1]
+                rim += Math.hypot(q[0] - p[0], q[1] - p[1])
+              }
+              // The hull runs through pixel centres: half a pixel all round is the pixels' own.
+              area = Math.abs(area) / 2 + rim / 2 + 1
+              var cx = (w - 1) / 2, cy = (h - 1) / 2
+              var reach = Math.max(cx - x0, x1 - cx, cy - y0, y1 - cy) * 2 + 1
+              done(Math.sqrt(area) / side, reach / side)
+            }
+          }
+
           Item {
             id: slider
             anchors.fill: parent
@@ -1253,14 +1453,23 @@ Item {
                       readonly property bool big: cell.zoom > 1.01
                       // Under the holographic theme the icon keeps a tile clear of its keyline.
                       readonly property real inset: root.holo ? panel.snap(root.tile * cell.zoom) : 0
+                      // Evens out how large the artwork looks (see icon sizes). Only
+                      // the picture is scaled, about the cell's centre: the cell, and
+                      // so the dock's layout, is the same for every icon.
+                      readonly property real fit: cell.isSep ? 1 : root.iconScaleFor(cell.key, src)
+                      readonly property real restSide: panel.snap((panel.restIcon - (root.holo ? panel.snap(root.tile) * 2 : 0)) * fit)
+                      readonly property real side: big ? (width - inset * 2) * fit : restSide
+                      readonly property real edge: panel.snap((width - side) / 2)
 
                       Image {
-                        anchors.fill: parent
-                        anchors.margins: icon.inset
+                        x: icon.edge
+                        y: icon.edge
+                        width: icon.side
+                        height: icon.side
                         visible: !icon.big || bigImg.status !== Image.Ready
                         source: icon.src
-                        sourceSize.width: Math.round((panel.restIcon - (root.holo ? panel.snap(root.tile) * 2 : 0)) * panel.dpr)
-                        sourceSize.height: Math.round((panel.restIcon - (root.holo ? panel.snap(root.tile) * 2 : 0)) * panel.dpr)
+                        sourceSize.width: Math.round(icon.restSide * panel.dpr)
+                        sourceSize.height: Math.round(icon.restSide * panel.dpr)
                         fillMode: Image.PreserveAspectFit
                         // Must stay async: a synchronous image://icon load
                         // crashes the whole shell inside QIcon::pixmap.
@@ -1269,12 +1478,14 @@ Item {
                       }
                       Image {
                         id: bigImg
-                        anchors.fill: parent
-                        anchors.margins: icon.inset
+                        x: icon.edge
+                        y: icon.edge
+                        width: icon.side
+                        height: icon.side
                         visible: icon.big && status === Image.Ready
                         source: root.magnify > 1 ? icon.src : ""
-                        sourceSize.width: Math.ceil(root.iconSize * root.magnify * panel.dpr)
-                        sourceSize.height: Math.ceil(root.iconSize * root.magnify * panel.dpr)
+                        sourceSize.width: Math.ceil(root.iconSize * root.magnify * icon.fit * panel.dpr)
+                        sourceSize.height: Math.ceil(root.iconSize * root.magnify * icon.fit * panel.dpr)
                         fillMode: Image.PreserveAspectFit
                         asynchronous: true
                         smooth: true
