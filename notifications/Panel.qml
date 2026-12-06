@@ -781,7 +781,9 @@ Panel {
     cornerRadius: 0
     slideIn: true
     keepMapped: true
-    borderSpec: root.holo ? Border.flat("transparent", 0) : Border.flat(Qt.alpha(Commons.Color.popups.text, 0.15), 1)
+    // A line down the open side only. The other three edges are the bar and the
+    // screen's own, where a line reads as a second edge.
+    borderSpec: root.holo ? Border.flat("transparent", 0) : Border.flat(Qt.alpha(Commons.Color.popups.text, 0.15), "0 0 0 1")
     // With frosted glass on (the overview's setting, shared with this
     // panel), translucent so the compositor's blur shows through; cards stay
     // opaque on top of it.
