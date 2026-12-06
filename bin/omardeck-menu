@@ -14,11 +14,16 @@
 #   omardeck-menu status      "installed" or "absent"
 #   omardeck-menu first-run   once per user: install, and open the menu there
 #
-# Every line this writes ends in the marker below, and only those are removed.
+# Every row this writes has an id starting with the prefix below, and only those
+# lines are removed. Nothing is written after a row: the menu reads the file as
+# JSON once whole-line comments are dropped, so a comment at the end of a line
+# makes it ignore the entire file (Omarchy 4.6). Lines an older Omardeck ended in
+# "// omardeck" are taken out too.
 
 set -uo pipefail
 
-MARK="// omardeck"
+PREFIX='"appearance.windows.omardeck-'
+OLD_MARK="// omardeck"
 ID=quokecola.omardeck
 FILE=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/omardeck/menu-offered
@@ -26,18 +31,21 @@ STATE=${XDG_STATE_HOME:-$HOME/.local/state}/omardeck/menu-offered
 rows() {
   local get="omarchy-bar get $ID" set="omarchy-bar set $ID"
   cat <<ROWS
-  "appearance.windows.omardeck-liquid-on": {"icon":"󰖌","label":"Liquid Glass On","description":"A lens at the edge of whatever is frosted","when":"[[ \$($get frost) != false && \$($get liquidGlass) != true ]]","action":"$set liquidGlass true --json"}, $MARK
-  "appearance.windows.omardeck-liquid-off": {"icon":"󰖌","label":"Liquid Glass Off","description":"A lens at the edge of whatever is frosted","when":"[[ \$($get frost) != false && \$($get liquidGlass) == true ]]","action":"$set liquidGlass false --json"}, $MARK
+  "appearance.windows.omardeck-liquid-on": {"icon":"󰖌","label":"Liquid Glass On","description":"A lens at the edge of whatever is frosted","when":"[[ \$($get frost) != false && \$($get liquidGlass) != true ]]","action":"$set liquidGlass true --json"},
+  "appearance.windows.omardeck-liquid-off": {"icon":"󰖌","label":"Liquid Glass Off","description":"A lens at the edge of whatever is frosted","when":"[[ \$($get frost) != false && \$($get liquidGlass) == true ]]","action":"$set liquidGlass false --json"},
 ROWS
 }
 
-installed() { [[ -f $FILE ]] && grep -qF "$MARK" "$FILE"; }
+ours() { grep "$@" -F -e "$PREFIX" -e "$OLD_MARK" "$FILE"; }
+# Rows in the current form; a file that still has the old marker is not "installed".
+installed() { [[ -f $FILE ]] && grep -qF "$PREFIX" "$FILE" && ! grep -qF "$OLD_MARK" "$FILE"; }
 
 remove() {
-  installed || return 0
+  [[ -f $FILE ]] && ours -q || return 0
   local tmp
   tmp=$(mktemp "$FILE.XXXXXX") || return 1
-  grep -vF "$MARK" "$FILE" >"$tmp" && cat "$tmp" >"$FILE"
+  ours -v >"$tmp"
+  cat "$tmp" >"$FILE"
   rm -f "$tmp"
 }
 
@@ -59,7 +67,11 @@ case ${1:-status} in
   remove) remove ;;
   status) installed && echo installed || echo absent ;;
   first-run)
-    [[ -e $STATE ]] && exit 0
+    if [[ -e $STATE ]]; then
+      # Rows an older Omardeck wrote make Omarchy 4.6 ignore the whole file: rewrite them.
+      [[ -f $FILE ]] && grep -qF "$OLD_MARK" "$FILE" && install
+      exit 0
+    fi
     mkdir -p "$(dirname "$STATE")" && : >"$STATE"
     install || exit 1
     command -v notify-send >/dev/null && notify-send -a Omardeck "Omardeck is set up" "Glassy windows and liquid glass are in the Omarchy menu, under Appearance › Windows, and in Omardeck's panel on the bar."
