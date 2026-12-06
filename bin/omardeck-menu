@@ -36,31 +36,72 @@ rows() {
 ROWS
 }
 
-ours() { grep "$@" -F -e "$PREFIX" -e "$OLD_MARK" "$FILE"; }
 # Rows in the current form; a file that still has the old marker is not "installed".
 installed() { [[ -f $FILE ]] && grep -qF "$PREFIX" "$FILE" && ! grep -qF "$OLD_MARK" "$FILE"; }
 
-remove() {
-  [[ -f $FILE ]] && ours -q || return 0
-  local tmp
-  tmp=$(mktemp "$FILE.XXXXXX") || return 1
-  ours -v >"$tmp"
-  cat "$tmp" >"$FILE"
-  rm -f "$tmp"
+# The two changes, each a filter from the file's lines to its new ones.
+without_rows() { grep -vF -e "$PREFIX" -e "$OLD_MARK"; true; }
+with_rows() {
+  # Before the brace that closes the file: the last line that is only a brace.
+  without_rows | ROWS=$(rows) awk '
+    { line[NR] = $0; if ($0 ~ /^[[:space:]]*}[[:space:]]*$/) last = NR }
+    END {
+      if (!last) exit 3
+      for (i = 1; i < last; i++) print line[i]
+      print ENVIRON["ROWS"]
+      for (i = last; i <= NR; i++) print line[i]
+    }'
 }
 
-install() {
-  remove || return 1
-  mkdir -p "$(dirname "$FILE")"
-  [[ -s $FILE ]] || printf '{\n}\n' >"$FILE"
-  # Before the brace that closes the file: the last line that is only a brace.
-  local last tmp
-  last=$(grep -n '^[[:space:]]*}[[:space:]]*$' "$FILE" | tail -1 | cut -d: -f1)
-  [[ -n $last ]] || { echo "No closing brace in $FILE; not touched." >&2; return 1; }
-  tmp=$(mktemp "$FILE.XXXXXX") || return 1
-  { head -n $((last - 1)) "$FILE"; rows; tail -n +"$last" "$FILE"; } >"$tmp" && cat "$tmp" >"$FILE"
-  rm -f "$tmp"
+# Puts the menu file through one of those filters. The file is the user's, and
+# other things write it (their editor, Omarchy's own menu tools), so it is never
+# opened for writing: the new contents are written beside it and renamed over it,
+# which a reader sees as the old file or the new one and never as half of either.
+# If it changed while the new contents were being worked out, they are thrown
+# away and worked out again from what is there now. Left alone when nothing
+# would change, and when it has no closing brace to put rows before.
+rewrite() {
+  local filter=$1 target snap tmp status try
+  target=$(realpath -m -- "$FILE") || return 1   # through a symlink, to the file itself
+  mkdir -p "$(dirname "$target")" || return 1
+  for try in 1 2 3; do
+    snap=$(mktemp "$target.XXXXXX") || return 1
+    tmp=$(mktemp "$target.XXXXXX") || { rm -f "$snap"; return 1; }
+    if [[ -s $target ]]; then
+      cp -- "$target" "$snap" && chmod --reference="$target" "$tmp"
+    else
+      printf '{\n}\n' >"$snap" && chmod 644 "$tmp"
+    fi || { rm -f "$snap" "$tmp"; return 1; }
+    "$filter" <"$snap" >"$tmp"
+    status=$?
+    if (( status != 0 )); then
+      rm -f "$snap" "$tmp"
+      (( status == 3 )) && echo "No closing brace in $FILE; not touched." >&2
+      return 1
+    fi
+    if [[ -f $target ]] && cmp -s "$tmp" "$target"; then
+      rm -f "$snap" "$tmp"
+      return 0
+    fi
+    # Still what was read? (A file that was not there, or was empty, must still be.)
+    if { [[ -s $target ]] && cmp -s "$snap" "$target"; } || { [[ ! -s $target ]] && [[ $(cat "$snap") == $'{\n}' ]]; }; then
+      rm -f "$snap"
+      mv -f -- "$tmp" "$target" && return 0
+      rm -f "$tmp"
+      return 1
+    fi
+    rm -f "$snap" "$tmp"
+  done
+  echo "$FILE kept changing; not touched." >&2
+  return 1
 }
+
+remove() {
+  [[ -f $FILE ]] && grep -qF -e "$PREFIX" -e "$OLD_MARK" "$FILE" || return 0
+  rewrite without_rows
+}
+
+install() { rewrite with_rows; }
 
 case ${1:-status} in
   install) install ;;
