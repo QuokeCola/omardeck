@@ -185,14 +185,32 @@ Panel {
   // says. Only the panel on the focused monitor answers.
   property string swipeKind: ""
 
+  // The archive was read when the swipe began; opening does not read it again.
+  property bool loadedForSwipe: false
+  function prepareForSwipe() {
+    preparePopup()
+    if (store) { store.load(); loadedForSwipe = true }
+    if (rowsDirty) rebuild(true)
+    if (list) list.forceLayout()
+  }
+
   function onFocusedScreen() {
     var focused = Hyprland.focusedMonitor
     return !!popup.screen && !!focused && focused.name === popup.screen.name
   }
 
+  // Two fingers at the pad's edge that never became a swipe, or a lost "disarm".
+  Timer { id: disarm; interval: 1500; onTriggered: popup.armed = false }
   function followSwipe(kind, progress, velocity) {
-    if (kind === "begin-open") {
+    if (kind === "arm") {
+      if (!root.opened && onFocusedScreen()) { popup.armed = true; disarm.restart() }
+    } else if (kind === "disarm") {
+      popup.armed = false
+    } else if (kind === "begin-open") {
       swipeKind = !root.opened && onFocusedScreen() ? "open" : ""
+      // The sheet comes in under the fingers with its cards already in it. Building
+      // them when the fingers lift instead froze it there for several frames.
+      if (swipeKind === "open") prepareForSwipe()
     } else if (kind === "begin-close") {
       swipeKind = root.opened && onFocusedScreen() ? "close" : ""
     } else if (kind === "move") {
@@ -203,10 +221,15 @@ Panel {
       // way cancels even past the halfway mark.
       var go = velocity > 0.9 || (progress > 0.35 && velocity > -0.6)
       var toOpen = swipeKind === "open" ? go : !go
+      // The sheet's own speed: a closing swipe counts its progress the other way.
+      var sheetVelocity = swipeKind === "open" ? velocity : -velocity
       swipeKind = ""
-      popup.release(toOpen)
+      popup.armed = false
+      popup.release(toOpen, sheetVelocity)
       if (toOpen && !root.opened) root.open()
       else if (!toOpen && root.opened) root.close()
+      // A swipe let go short of open: nothing opened, so nothing else unloads the cards.
+      if (!root.opened) { loadedForSwipe = false; popupUnload.restart() }
     }
   }
 
@@ -469,8 +492,9 @@ Panel {
   readonly property bool headerKeys: clearButton.activeFocus || moreButton.activeFocus
 
   function rebuild(forOpening) {
-    // The archive and unread count stay live; display groups are needed only while open.
-    if (!root.opened && forOpening !== true) { rowsDirty = true; return }
+    // The archive and unread count stay live. The rows are not rebuilt on every
+    // arrival while shut, only once things have been quiet (see warmRows).
+    if (!root.opened && forOpening !== true) { rowsDirty = true; warmRows.restart(); return }
     rowsDirty = false
     var focused = cursorIndex >= 0 && cursorIndex < rows.length ? rows[cursorIndex].id : ""
     var next = Model.stackRows(entries, expandedGroups, filter, browserGrouping, BrowserIdentity)
@@ -584,7 +608,8 @@ Panel {
     keyboardNavigation = false
     cursorIndex = -1
     cursorDismiss = false
-    if (store) store.load()
+    if (store && !loadedForSwipe) store.load()
+    loadedForSwipe = false
     readMark = lastSeen
     if (store) store.markSeen()
     if (rowsDirty) rebuild()
@@ -695,8 +720,19 @@ Panel {
 
   // ------------------------------------------------------------------- panel
 
-  // Keep the controller alive; release only the view after close animations finish.
+  // The view stays built while the sheet is shut, and is brought up to date a
+  // moment after anything changes. Building it takes several frames (grouping
+  // the archive, then laying the cards out), and a trackpad swipe has nowhere to
+  // put them: at the start the sheet is late to the fingers, at the end it
+  // freezes as they lift. Kept ready, a swipe or a key opens it at once.
   property bool popupContentActive: false
+  function warm() {
+    if (root.opened || popup.sheetShown) return
+    popupContentActive = true
+    if (rowsDirty) rebuild(true)
+    if (list) list.forceLayout()
+  }
+  Timer { id: warmRows; interval: 1200; onTriggered: root.warm() }
   function preparePopup() {
     popupUnload.stop()
     popupContentActive = true
@@ -712,12 +748,12 @@ Panel {
     id: popupUnload
     interval: 1000
     onTriggered: {
-      if (!root.opened && !popup.visible) {
-        root.popupContentActive = false
-        root.rows = []
+      // Shut and out of sight: fold the stacks back up for the next visit.
+      if (!root.opened && !popup.sheetShown) {
         root.expandedGroups = ({})
         root.cursorIndex = -1
         root.rowsDirty = true
+        root.warm()
       }
     }
   }
@@ -744,6 +780,7 @@ Panel {
     gap: 0
     cornerRadius: 0
     slideIn: true
+    keepMapped: true
     borderSpec: root.holo ? Border.flat("transparent", 0) : Border.flat(Qt.alpha(Commons.Color.popups.text, 0.15), 1)
     // With frosted glass on (the overview's setting, shared with this
     // panel), translucent so the compositor's blur shows through; cards stay

@@ -7,6 +7,8 @@ reads the touchpad's raw multitouch events instead (read-only, never grabbed:
 scrolling keeps working) and prints the gesture on stdout, one line per frame,
 for Service.qml to forward to the panel:
 
+    arm               two fingers landed at the right edge: an open may follow
+    disarm            it did not (they lifted, scrolled, or went the other way)
     begin open        two fingers landed at the right edge and moved left
     begin close       two fingers moved right (the panel ignores it when shut)
     move <p>          progress along that direction, 1.0 = one full panel width
@@ -18,6 +20,7 @@ Sleeps in read() until the pad is touched.
 """
 import fcntl
 import os
+import select
 import struct
 import sys
 import time
@@ -26,6 +29,12 @@ import time
 EDGE = 0.08      # both fingers must land within this strip to open
 FULL = 0.30      # finger travel that moves the panel its whole width
 DECIDE = 0.015   # travel before a touch counts as a horizontal swipe
+# How long one of the two fingers may go missing before the swipe is over. A
+# finger sliding in from the pad's edge is let go and picked up again under a
+# new tracking id (seen on the XPS 14 pad with kernel 7.3: once per finger, one
+# report long, about 7 ms), and without this each of those ended the swipe a
+# frame or two after it began.
+GAP = 0.04
 
 EV_SYN, EV_ABS = 0x00, 0x03
 SYN_REPORT = 0
@@ -68,10 +77,17 @@ class Tracker:
         self.reset()
 
     def reset(self):
+        self.disarm()
         self.state = "idle"     # idle | pending | open | close | ignore
         self.edge = False
         self.x0 = self.y0 = 0.0
         self.samples = []       # (t, progress) for the release velocity
+        self.gap = None         # when a finger went missing mid-swipe
+
+    def disarm(self):
+        if getattr(self, "armed", False) and self.state != "open":
+            emit("disarm")
+        self.armed = False
 
     def progress(self, cx):
         sign = -1 if self.state == "open" else 1
@@ -80,17 +96,25 @@ class Tracker:
     def frame(self, t, fingers):
         count = len(fingers)
         if count != 2:
-            if self.state in ("open", "close"):
-                p = self.samples[-1][1] if self.samples else 0.0
-                emit(f"end {p:.4f} {self.velocity(t):.4f}")
-            self.reset()
+            # One finger short: wait a moment for it to come back (see GAP).
+            # Both gone, or a third down, is over at once.
+            if count == 1 and self.state in ("pending", "open", "close"):
+                if self.gap is None:
+                    self.gap = t
+                if t - self.gap <= GAP:
+                    return
+            self.finish(t)
             return
+        self.gap = None
         cx = (fingers[0][1] + fingers[1][1]) / 2
         cy = (fingers[0][2] + fingers[1][2]) / 2
         if self.state == "idle":
             self.state = "pending"
             self.edge = all(f[1] >= self.edge_x for f in fingers)
             self.x0, self.y0 = cx, cy
+            if self.edge:
+                self.armed = True
+                emit("arm")
             return
         if self.state == "pending":
             dx, dy = cx - self.x0, cy - self.y0
@@ -104,6 +128,7 @@ class Tracker:
                 self.state = "close"
             else:
                 self.state = "ignore"       # leftward, but not from the edge
+            self.disarm()
             if self.state == "ignore":
                 return
             emit("begin " + self.state)
@@ -112,6 +137,12 @@ class Tracker:
             self.samples.append((t, p))
             self.samples = [s for s in self.samples if t - s[0] <= 0.08]
             emit(f"move {p:.4f}")
+
+    def finish(self, t):
+        if self.state in ("open", "close"):
+            p = self.samples[-1][1] if self.samples else 0.0
+            emit(f"end {p:.4f} {self.velocity(t):.4f}")
+        self.reset()
 
     def velocity(self, t):
         recent = [s for s in self.samples if t - s[0] <= 0.08]
@@ -128,6 +159,11 @@ def run(path):
         slot = 0
         down = 0    # slots with a finger on the pad
         while True:
+            # A finger that lifts and stays up sends nothing more, so a held
+            # gap has to be timed out here rather than by the next report.
+            if tracker.gap is not None and not select.select([fd], [], [], GAP)[0]:
+                tracker.finish(tracker.gap + GAP)
+                continue
             data = os.read(fd, EVENT.size * 64)
             usable = len(data) - len(data) % EVENT.size
             for sec, usec, etype, code, value in EVENT.iter_unpack(memoryview(data)[:usable]):

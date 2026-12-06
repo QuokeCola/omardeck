@@ -115,15 +115,36 @@ PanelWindow {
   }
 
   // Settling open after a swipe: a spring, so a sheet let go short of home
-  // overshoots a touch and one pulled past it bounces back.
-  SpringAnimation {
+  // overshoots a touch and one pulled past it bounces back. Stepped here once
+  // per frame rather than by SpringAnimation, which moves its value 60 times a
+  // second whatever the display does (every other frame a repeat at 120 Hz),
+  // and which cannot be told how fast the sheet was already going: it starts
+  // from rest, so the sheet stopped dead under the lifting fingers and set off
+  // again. This one carries on at the speed it was let go.
+  property real slideVelocity: 0   // slideProgress per second
+  FrameAnimation {
     id: slideSpring
-    target: root
-    property: "slideProgress"
-    spring: 4.5
-    damping: 0.34
-    epsilon: 0.0015
-    onStopped: root.gestureSettling = false
+    readonly property real frequency: 16    // rad/s
+    readonly property real dampingRatio: 0.78
+    onRunningChanged: if (!running) root.gestureSettling = false
+    onTriggered: {
+      var x = root.slideProgress, v = root.slideVelocity
+      var dt = Math.min(0.05, Math.max(0, frameTime))
+      var steps = Math.max(1, Math.ceil(dt / 0.004)), h = dt / steps
+      for (var i = 0; i < steps; i++) {
+        v += (frequency * frequency * (1 - x) - 2 * dampingRatio * frequency * v) * h
+        x += v * h
+      }
+      if (Math.abs(1 - x) < 0.0015 && Math.abs(v) < 0.02) {
+        root.slideVelocity = 0
+        root.slideProgress = 1
+        stop()
+        return
+      }
+      root.slideVelocity = v
+      // Never past what the surface has room to draw.
+      root.slideProgress = Math.min(x, root.maxShownProgress - 0.02)
+    }
   }
 
   // Rubber band: past `1` the sheet follows the fingers with growing
@@ -143,8 +164,9 @@ PanelWindow {
   }
 
   // Fingers lifted. The caller then opens or closes the owner; the animation
-  // started here carries the sheet the rest of the way.
-  function release(toOpen) {
+  // started here carries the sheet the rest of the way. `velocity` is how fast
+  // the sheet was moving when let go, in slideProgress per second.
+  function release(toOpen, velocity) {
     dragging = false
     // Following the fingers is the user's own motion and stays. What happens
     // after they lift is the sheet's, so reduced motion lands it at once.
@@ -156,12 +178,14 @@ PanelWindow {
       slideProgress = toOpen ? 1 : 0
       return
     }
-    gestureSettling = true
     slideSpring.stop()
     slideCurve.stop()
     slideAway.stop()
+    gestureSettling = true
     if (toOpen) {
-      slideSpring.to = 1
+      // Pulled past home, the fingers were working against the rubber band and
+      // the sheet was barely moving: it comes back from rest.
+      slideVelocity = slideProgress >= 1 ? 0 : Math.max(-2, Math.min(6, Number(velocity) || 0))
       slideSpring.start()
     } else {
       slideAway.duration = Style.duration(Math.max(120, 260 * Math.min(1, slideProgress)))
@@ -197,11 +221,24 @@ PanelWindow {
   screen: anchorWindow ? anchorWindow.screen : null
   // Not while it has stepped all the way aside: an open sheet with nothing
   // on screen must not keep a full-screen surface catching the pointer.
+  // A sheet that a trackpad swipe pulls in keeps its surfaces mapped while it is
+  // away. Mapping them takes over a tenth of a second (two new windows, one
+  // after the other, and their first frame), which is most of a quick swipe:
+  // the sheet first appeared a third to half of the way in. Away, the sheet's
+  // surface is one pixel wide, so the compositor has nothing to blur, and
+  // neither surface takes any input.
+  // Widening it again still takes a few frames, so the owner sets `armed` as soon
+  // as a swipe looks likely (two fingers down at the pad's edge), ahead of the
+  // first movement.
+  property bool keepMapped: false
+  property bool armed: false
+  readonly property bool away: keepMapped && slideIn && !fromTop && !sheetShown
+  readonly property bool parked: away && !armed
   readonly property bool sheetShown: slideIn ? (open || popoutSwitching || slideProgress > 0) && yieldTo < 1
                                            : (open || popoutSwitching || card.opacity > 0)
   // A sliding sheet maps only after its dismissal surface, so it is created
   // after it and stacks above it.
-  visible: sheetShown && (!slideIn || dismissSurface.visible)
+  visible: (sheetShown || away) && (!slideIn || dismissSurface.visible)
   color: "transparent"
   exclusionMode: ExclusionMode.Ignore
 
@@ -246,7 +283,7 @@ PanelWindow {
     right: true
   }
   margins.top: fromTop ? surfaceY : 0
-  implicitWidth: slideIn && !fromTop ? stripWidth : screenW
+  implicitWidth: parked ? 1 : slideIn && !fromTop ? stripWidth : screenW
   implicitHeight: fromTop ? Math.max(1, Math.ceil(cardOrigin.y + contentHeight - surfaceY) + 1) : screenH
 
   // The furthest a sheet is ever drawn past its resting place, with room to
@@ -490,7 +527,7 @@ PanelWindow {
   PanelWindow {
     id: dismissSurface
     screen: root.screen
-    visible: root.slideIn && root.sheetShown
+    visible: root.slideIn && (root.sheetShown || root.away)
     color: "transparent"
     exclusionMode: ExclusionMode.Ignore
 
@@ -506,8 +543,8 @@ PanelWindow {
     }
 
     mask: Region {
-      width: root.screenW
-      height: root.screenH
+      width: root.away ? 0 : root.screenW
+      height: root.away ? 0 : root.screenH
     }
 
     Loader {

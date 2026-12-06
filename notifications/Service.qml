@@ -36,6 +36,12 @@ Item {
   function warmBrowserIcons(rows) { browserIcons.warm(rows) }
 
   property var entries: []
+  // The archive listing the entries were last taken from, or matched. Any other
+  // change to them forgets it. A reread that returns the same text is then known
+  // to change nothing without parsing and comparing 500 entries, which costs a
+  // couple of frames just as the sheet opens.
+  property string listedText: ""
+  onEntriesChanged: listedText = ""
   // Keep removals authoritative while watcher events and older reads drain.
   // The disk store retains the same tombstones across shell restarts.
   property var removedKeys: ({})
@@ -313,6 +319,7 @@ Item {
       onStreamFinished: {
         // A watcher event newer than this read wins; reconcile again after the read drains.
         if (root.listRevision !== root.archiveRevision) { root.loadPending = true; reloadArchive.restart(); return }
+        if (root.loaded && text !== "" && text === root.listedText) { root.loadError = ""; return }
         var data
         try {
           data = JSON.parse(text)
@@ -322,8 +329,9 @@ Item {
         data = root.visibleEntries(data)
         var wasLoaded = root.loaded
         root.loaded = true
-        if (wasLoaded && !root.differsFrom(data)) return
+        if (wasLoaded && !root.differsFrom(data)) { root.listedText = text; return }
         root.entries = data
+        root.listedText = text
         root.entriesReset()
       }
     }
@@ -461,7 +469,8 @@ Item {
     stdout: SplitParser {
       onRead: function(line) {
         var f = String(line).split(" ")
-        if (f[0] === "begin") root.swipe("begin-" + f[1], 0, 0)
+        if (f[0] === "arm" || f[0] === "disarm") root.swipe(f[0], 0, 0)
+        else if (f[0] === "begin") root.swipe("begin-" + f[1], 0, 0)
         else if (f[0] === "move") root.swipe("move", Number(f[1]), 0)
         else if (f[0] === "end") root.swipe("end", Number(f[1]), Number(f[2]))
       }
